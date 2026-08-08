@@ -1,0 +1,100 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  id-token: write   # required for OIDC auth to AWS
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT_NAME: cloudops-starter
+
+jobs:
+  # --- Build & test the app image on every push and PR ---
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t ${{ env.PROJECT_NAME }}:${{ github.sha }} .
+
+      - name: Smoke test the container
+        run: |
+          docker run -d -p 8080:8080 --name smoke-test ${{ env.PROJECT_NAME }}:${{ github.sha }}
+          sleep 3
+          curl --fail http://localhost:8080/healthz
+          docker stop smoke-test
+
+  # --- Provision/update infrastructure (main branch only) ---
+  terraform:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      ecr_repo: ${{ steps.tf_outputs.outputs.ecr_repo }}
+      cluster_name: ${{ steps.tf_outputs.outputs.cluster_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform init & apply
+        working-directory: terraform
+        run: |
+          terraform init
+          terraform apply -auto-approve
+
+      - name: Export Terraform outputs
+        id: tf_outputs
+        working-directory: terraform
+        run: |
+          echo "ecr_repo=$(terraform output -raw ecr_repository_url)" >> "$GITHUB_OUTPUT"
+          echo "cluster_name=$(terraform output -raw cluster_name)" >> "$GITHUB_OUTPUT"
+
+  # --- Push image and deploy to the cluster ---
+  deploy:
+    needs: terraform
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        run: aws ecr get-login-password --region ${{ env.AWS_REGION }} | \
+          docker login --username AWS --password-stdin ${{ needs.terraform.outputs.ecr_repo }}
+
+      - name: Build, tag, and push image
+        run: |
+          IMAGE="${{ needs.terraform.outputs.ecr_repo }}:${{ github.sha }}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ needs.terraform.outputs.cluster_name }} --region ${{ env.AWS_REGION }}
+
+      - name: Deploy to EKS
+        run: |
+          IMAGE="${{ needs.terraform.outputs.ecr_repo }}:${{ github.sha }}"
+          sed "s|IMAGE_PLACEHOLDER|$IMAGE|" k8s/deployment.yaml | kubectl apply -f -
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/hpa.yaml
+          kubectl rollout status deployment/cloudops-status-api --timeout=120s
